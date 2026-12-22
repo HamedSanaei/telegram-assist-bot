@@ -16,8 +16,7 @@ from typing import TYPE_CHECKING, Protocol, TextIO, cast
 from telethon import TelegramClient  # type: ignore[import-untyped]
 from telethon import utils as telethon_utils
 from telethon.errors import (  # type: ignore[import-untyped]
-    AuthKeyError,
-    AuthKeyNotFound,
+    AuthKeyDuplicatedError,
     AuthKeyUnregisteredError,
     ChannelPrivateError,
     ChatAdminRequiredError,
@@ -67,6 +66,8 @@ if TYPE_CHECKING:
     from types import TracebackType
 
 
+# An unrecognized key or an unspecified 406 does not confirm revocation.
+_CONFIRMED_AUTH_ERRORS = (AuthKeyDuplicatedError, UnauthorizedError)
 _NETWORK_ERRNOS = frozenset(
     {
         errno.ECONNABORTED,
@@ -98,11 +99,13 @@ def classify_telegram_session_failure(
     unknown = False
     seen: set[int] = set()
     current: BaseException | None = error
-    while current is not None and id(current) not in seen:
+    while current is not None:
+        if id(current) in seen:
+            return None, 0
         seen.add(id(current))
         if isinstance(current, TelegramSessionCleanupError):
             return None, 0
-        if isinstance(current, (AuthKeyNotFound, AuthKeyError, UnauthorizedError)):
+        if isinstance(current, _CONFIRMED_AUTH_ERRORS):
             return ErrorClassification(ErrorCategory.AUTHORIZATION, False), 0
         if isinstance(
             current,
@@ -129,7 +132,7 @@ def classify_telegram_session_failure(
         ):
             category = ErrorCategory.TIMEOUT
         elif (
-            isinstance(current, (ConnectionError, ServerError, TelegramTransientError))
+            isinstance(current, (ConnectionError, ServerError))
             or (isinstance(current, OSError) and current.errno in _NETWORK_ERRNOS)
             or (
                 isinstance(current, socket.gaierror)
@@ -138,9 +141,12 @@ def classify_telegram_session_failure(
         ):
             category = ErrorCategory.TRANSIENT
         else:
-            unknown = True
+            if not isinstance(current, TelegramTransientError):
+                unknown = True
             category = None
-        if classified is None and category is not None:
+        if category is not None and (
+            classified is None or category is ErrorCategory.RATE_LIMIT
+        ):
             classified = ErrorClassification(category, True)
 
         cause = current.__cause__
@@ -398,7 +404,7 @@ class TelethonSessionAdapter:
             await self.close()
             if isinstance(error, TelegramGatewayError):
                 raise
-            raise self._map_error(error) from error
+            raise self._map_error(error, noninteractive=True) from error
         return client
 
     async def inspect_session(self) -> TelegramSessionStatus:
@@ -447,7 +453,7 @@ class TelethonSessionAdapter:
             except TelegramGatewayError:
                 raise
             except Exception as error:
-                raise self._map_error(error) from error
+                raise self._map_error(error, noninteractive=True) from error
 
     async def resolve_channel(
         self,
@@ -513,7 +519,7 @@ class TelethonSessionAdapter:
             except TelegramGatewayError:
                 raise
             except Exception as error:
-                raise self._map_error(error) from error
+                raise self._map_error(error, noninteractive=True) from error
 
     @asynccontextmanager
     async def _validation_client(
@@ -706,14 +712,16 @@ class TelethonSessionAdapter:
             path.chmod(mode)
 
     @staticmethod
-    def _map_error(error: Exception) -> Exception:
+    def _map_error(error: Exception, *, noninteractive: bool = False) -> Exception:
         if isinstance(
             error, (TelegramOperationTimeoutError, TelegramSessionInvalidError)
         ):
             return error
         if isinstance(error, FloodWaitError):
             return TelegramRateLimitError(max(0, int(error.seconds)), cause=error)
-        if isinstance(error, (AuthKeyError, AuthKeyNotFound, UnauthorizedError)):
+        if isinstance(error, UnauthorizedError) or (
+            noninteractive and isinstance(error, _CONFIRMED_AUTH_ERRORS)
+        ):
             return TelegramSessionInvalidError(cause=error)
         if isinstance(error, (ConnectionError, OSError)):
             return TelegramTransientError(cause=error)

@@ -1252,7 +1252,10 @@ def test_permanent_source_failure_visits_next_source_without_whole_crawl_retry()
     run(scenario())
 
 
-def test_runtime_recovers_after_more_than_twenty_failed_lifecycles() -> None:
+@pytest.mark.parametrize("jitter", [0.0, 0.5, 1.0])
+def test_runtime_recovers_after_more_than_twenty_failed_lifecycles(
+    jitter: float,
+) -> None:
     async def scenario() -> None:
         foundation, sink, order = setup()
         lifecycles: list[
@@ -1337,7 +1340,7 @@ def test_runtime_recovers_after_more_than_twenty_failed_lifecycles() -> None:
                 environ={},
                 logger=foundation.logger,
                 sleeper=sleep,
-                jitter_source=lambda: 0.5,
+                jitter_source=lambda: jitter,
                 monotonic_clock=lambda: now,
             )
         )
@@ -1350,9 +1353,13 @@ def test_runtime_recovers_after_more_than_twenty_failed_lifecycles() -> None:
         assert disconnect is not None
         disconnect.set()
         assert await readiness.get() == 29
-        assert delays[:7] == [15, 30, 60, 120, 240, 300, 300]
+        multiplier = 0.8 + 0.4 * jitter
+        assert delays[:7] == pytest.approx(
+            [min(step * multiplier, 300) for step in [15, 30, 60, 120, 240, 300, 300]]
+        )
+        assert all(0 < delay <= 300 for delay in delays)
         assert len(delays) == 29
-        assert now > 7200
+        assert now > 3600
         attempts = (
             foundation.configuration.settings.telegram.ingestion.max_reconnect_attempts
         )
@@ -1372,13 +1379,13 @@ def test_runtime_recovers_after_more_than_twenty_failed_lifecycles() -> None:
         assert disconnect is not None
         disconnect.set()
         assert await readiness.get() == 30
-        assert delays[-1] == 300
+        assert delays[-1] == pytest.approx(min(300 * multiplier, 300))
         now += 300
         disconnect = lifecycles[-1][0].disconnected
         assert disconnect is not None
         disconnect.set()
         assert await readiness.get() == 31
-        assert delays[-1] == 15
+        assert delays[-1] == pytest.approx(15 * multiplier)
         lifecycles[-1][3].request_stop()
         assert await task is FoundationExitCode.SUCCESS
         assert all(

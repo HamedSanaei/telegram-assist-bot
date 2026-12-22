@@ -72,3 +72,24 @@ verification and any unavailable deployment checks. Push a draft PR for review.
   module to the existing required wheel-member list.
 - Live Docker tests require an isolated Docker engine/image. CI results and
   production readiness are outside local verification.
+
+## PR #18 review follow-up
+- The noninteractive session adapter distinguishes confirmed invalid authorization
+  from an ambiguous `AuthKeyNotFound`. Ambiguous or unclassified failures retain
+  bounded exit 3 and preserve the session. A generic transient wrapper requires a
+  recognized cause.
+- Both bounded startup retries and lifecycle recovery respect Telegram's
+  FloodWait minimum. The startup retry override is scoped to the operational
+  runtime and retains the existing maximum attempt count.
+- Shutdown attempts to mark the current heartbeat stopped even if worker drain
+  or AI cleanup fails. A failed stop write leaves the heartbeat to expire through
+  the existing staleness window and preserves the original cleanup failure.
+
+The review regression selection reproduced 12 failures on the previous PR head.
+The updated Linux Python 3.12 suite with MongoDB 7.0.32 passed 2,274 tests
+(three live tests deselected), with 90.38% total coverage and branch measurement
+enabled. Ruff, mypy, lockfile, text and whitespace checks passed. The full
+locked Linux secret hook passed after refreshing line numbers and metadata.
+Finding identities and detector settings are unchanged. Wheel and sdist
+validation and a clean wheel import passed. Hosted matrix results for the
+updated commit and production readiness remain separate.

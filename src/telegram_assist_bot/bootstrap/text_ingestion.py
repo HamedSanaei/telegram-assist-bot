@@ -132,6 +132,13 @@ TELETHON_DISCONNECT_TASK = "telethon-disconnected"
 """Name of the task supervising the shared Telegram connection."""
 
 
+def _telegram_startup_retry_floor(error: Exception) -> float | None:
+    classification, retry_after = classify_telegram_session_failure(error)
+    return (
+        retry_after if classification is not None and classification.retryable else None
+    )
+
+
 class TextIngestionCleanupError(RuntimeError):
     """Report a failure to release the lifecycle's resources."""
 
@@ -428,6 +435,11 @@ class TextIngestionApplication:
             )
             gateway = self._dependencies.gateway_factory(loaded)
             self._gateway = gateway
+            retry_delay_floor = (
+                _telegram_startup_retry_floor
+                if self._dependencies.runtime_worker_factory is not None
+                else None
+            )
             telegram_stage = "validation"
             try:
                 report = await execute_with_retry(
@@ -438,6 +450,7 @@ class TextIngestionApplication:
                     logger=logger,
                     sleeper=self._dependencies.sleeper,
                     jitter_source=self._dependencies.jitter_source,
+                    retry_delay_floor=retry_delay_floor,
                 )
             except TelegramChannelValidationError as error:
                 for issue in error.issues:
@@ -474,6 +487,7 @@ class TextIngestionApplication:
                 logger=logger,
                 sleeper=self._dependencies.sleeper,
                 jitter_source=self._dependencies.jitter_source,
+                retry_delay_floor=retry_delay_floor,
             )
             telegram_stage = None
             logger.emit(level=LogLevel.INFO, event_name="telegram_session_opened")
@@ -1799,26 +1813,29 @@ async def _create_publication_worker(
                 if readiness_marker is not None:
                     tasks.append(readiness_marker)
                 try:
-                    await _drain_tasks([cast_task(task) for task in tasks])
+                    try:
+                        await _drain_tasks([cast_task(task) for task in tasks])
+                    finally:
+                        if ai_session is not None:
+                            try:
+                                await ai_session.close()
+                            except Exception as error:
+                                raise TextIngestionCleanupError from error
                 finally:
-                    if ai_session is not None:
-                        try:
-                            await ai_session.close()
-                        except Exception as error:
-                            raise TextIngestionCleanupError from error
-                try:
-                    await heartbeat.beat(
-                        heartbeat_owner,
-                        started_at=started_at,
-                        now=datetime.now(UTC),
-                        status="stopped",
-                    )
-                except Exception as error:  # noqa: BLE001 - preserve critical cause.
-                    owned_foundation.logger.emit(
-                        level=LogLevel.ERROR,
-                        event_name="runtime_heartbeat_stop_failed",
-                        fields={"failure_type": type(error).__name__},
-                    )
+                    try:
+                        await heartbeat.beat(
+                            heartbeat_owner,
+                            started_at=started_at,
+                            now=datetime.now(UTC),
+                            status="stopped",
+                        )
+                    except Exception as error:  # noqa: BLE001 - preserve critical cause.
+                        with suppress(Exception):
+                            owned_foundation.logger.emit(
+                                level=LogLevel.ERROR,
+                                event_name="runtime_heartbeat_stop_failed",
+                                fields={"failure_type": type(error).__name__},
+                            )
 
     return OperationalWorker()
 
