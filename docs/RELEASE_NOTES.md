@@ -1,5 +1,21 @@
 # Release Notes
 
+## v1.1.7 - Prolonged Telegram outage recovery
+
+- Recover the operational runtime after positively identified transient Telegram
+  failures, even after more than 20 unsuccessful startup lifecycles. Drain workers
+  and release the session before replacement; use capped jittered backoff.
+- Honor Telegram FloodWait during startup and lifecycle recovery. Reset backoff
+  after stable readiness; attempt a stopped heartbeat even after cleanup failure.
+- Preserve terminal authorization/configuration handling, bounded Docker recovery
+  for ambiguous AuthKeyNotFound and unknown errors, and the existing history
+  catch-up window. No automatic login or duplicate session ownership.
+- No database migration, new dependency, configuration key or Compose restart
+  policy change. Preserve durable publication, scheduling and media/session data.
+- PR #18 closes #17. All four hosted Quality jobs passed on b80797c, with 2,274
+  tests per Python version and three live tests deselected. Live Telegram
+  recovery and production deployment remain unverified.
+
 ## v1.1.6 — Native scheduling transport recovery
 
 - Native scheduling now classifies transient MongoDB and Telegram transport
