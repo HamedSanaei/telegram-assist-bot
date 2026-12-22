@@ -961,3 +961,9 @@
   explicit start or the next enabled host/daemon recovery event. The session lock
   protects one shared filesystem, not cloned sessions on another host. Explicit
   unknown publication outcomes remain operator-review items, never auto-resends.
+
+T105 adds recovery inside the runtime process for known transient Telegram
+startup or disconnect failures. The process waits for ownership release before
+creating a new lifecycle. Docker remains the bounded crash guard for unrelated
+or unknown failures, and the systemd unit retains responsibility for host/daemon
+boot. This division preserves permanent exits and explicit administrative stops.

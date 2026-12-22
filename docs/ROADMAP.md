@@ -213,6 +213,7 @@ release `v1.1.4` رفع می‌کند.
 | [T102](tasks/T102-ingestion-cpu-and-history-recovery.md) | Durable ingestion rejection, bounded retries, incremental history and measured CPU recovery | T009–T019، T064، T077، T101 | `5.2–5.7`، `5.9`، `13`، `14`، `16` | Completed |
 | [T103](tasks/T103-v1-1-5-release-and-kingofilter-rollout.md) | v1.1.5 release and scoped kingofilter rollout | T100–T102 | `18.7–18.8`، `19` | Released; observation superseded by T104 |
 | [T104](tasks/T104-native-scheduling-recovery-and-kingofilter-restore.md) | Native scheduling transport recovery and scoped Kingofilter restoration | T067، T070، T071، T100–T103 | `5.17–5.19`، `13–16`، `18` | Completed |
+| [T105](tasks/T105-telegram-runtime-recovery.md) | Operational runtime recovery after prolonged Telegram outages | T070, T071, T104 | 5.1–5.3, 13–16, 18 | Completed |
 
 ## Maintenance
 

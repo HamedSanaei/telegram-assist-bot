@@ -33,9 +33,11 @@ from telegram_assist_bot.infrastructure.telegram.user import (
     session_adapter as session_adapter_module,
 )
 from telegram_assist_bot.infrastructure.telegram.user.session_adapter import (
+    TelegramSessionCleanupError,
     TelethonSessionAdapter,
     create_telethon_client,
 )
+from telegram_assist_bot.shared.retry import RetryPolicy, execute_with_retry
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Coroutine
@@ -80,6 +82,9 @@ class FakeClient:
             self.disconnect_event.set()
         if self.state.authorized:
             self.path.write_text("synthetic-authorized-session", encoding="utf-8")
+
+    async def get_me(self) -> object | None:
+        return object() if self.state.authorized else None
 
     async def is_user_authorized(self) -> bool:
         self.calls.append("authorized")
@@ -525,3 +530,68 @@ def test_context_manager_lock_release_is_idempotent(tmp_path: Path) -> None:
     with lock as acquired:
         assert acquired is lock
     lock.release()
+
+
+def test_expired_asyncio_deadline_exhausts_startup_retries(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        class SlowClient(FakeClient):
+            async def connect(self) -> None:
+                self.calls.append("connect")
+                await asyncio.Event().wait()
+
+        (tmp_path / "source.session").write_text("synthetic", encoding="utf-8")
+        client = SlowClient(tmp_path / "source.session", SessionState())
+        gateway = adapter(
+            tmp_path,
+            FakeFactory(client.state),
+            client_factory=lambda *_args: client,
+            timeout_seconds=0.01,
+        )
+
+        class Logger:
+            def emit(self, **_event: object) -> None:
+                pass
+
+        with pytest.raises(TelegramOperationTimeoutError) as error:
+            await execute_with_retry(
+                gateway.validate_account,
+                operation_name="telegram_startup_validation",
+                operation_is_safe_to_retry=True,
+                policy=RetryPolicy(3, 0, 0),
+                logger=Logger(),
+                sleeper=asyncio.sleep,
+                jitter_source=lambda: 0.5,
+            )
+        assert isinstance(error.value.__cause__, TimeoutError)
+        assert client.calls == ["connect", "disconnect"] * 3
+
+    run(scenario())
+
+
+def test_failed_disconnect_keeps_lock_until_client_closes(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        class DisconnectingClient(FakeClient):
+            blocked = True
+
+            async def disconnect(self) -> None:
+                if self.blocked:
+                    raise ConnectionError("synthetic disconnect failure")
+                await super().disconnect()
+
+        session = tmp_path / "source.session"
+        session.write_text("synthetic", encoding="utf-8")
+        state = SessionState(authorized=True)
+        client = DisconnectingClient(session, state)
+        first = adapter(tmp_path, FakeFactory(state), client_factory=lambda *_: client)
+        second = adapter(tmp_path, FakeFactory(state), lock_timeout_seconds=0.01)
+        await first.open_authorized_client()
+        with pytest.raises(TelegramSessionCleanupError):
+            await first.close()
+        with pytest.raises(TelegramSessionMutationConflictError):
+            await second.open_authorized_client()
+        client.blocked = False
+        await first.close()
+        await second.open_authorized_client()
+        await second.close()
+
+    run(scenario())

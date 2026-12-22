@@ -411,6 +411,29 @@ restores only the existing identity-checked runtime after host/Docker starts;
 it does not add an unbounded process restart loop. The marker makes legacy boot
 recovery start only the other services, never this runtime.
 
+The runtime process recovers from recognized Telegram startup transport failures
+and exhausted Telethon disconnects after releasing its tasks, session and MongoDB
+client. Recovery uses jittered delays starting at 15 seconds and capped at five
+minutes. A Telegram FloodWait may require a longer minimum delay. Five minutes of
+operational readiness reset backoff. A short disconnect repaired by Telethon
+keeps the current runtime lifecycle.
+
+Compare `docker compose ps --all runtime`, runtime logs and heartbeat freshness
+when diagnosing an outage. A running container can be waiting to reconnect.
+A fresh `running` heartbeat follows `operational_runtime_ready`. A missing,
+stale, `starting` or `stopped` heartbeat is offline in the approval panel.
+`runtime_recovery_scheduled` reports the stage, attempt and delay.
+`runtime_recovery_prolonged` reports an extended outage once per failure streak.
+`runtime_recovered` records a return to readiness, and `runtime_terminal_stop`
+records a deliberate terminal exit. The oneshot unit's `active (exited)` status
+only describes its Compose invocation. Check the actual installed unit before
+changing ownership, since an instance can still use a legacy whole-stack unit.
+
+Recovery resumes the configured history window, checkpoints and durable jobs.
+An outage longer than the history window can leave older source posts outside
+automatic collection. Existing uncertain publication outcomes retain their
+reconciliation and operator-review rules.
+
 Persistent intentional administrative shutdown:
 
 ```sh

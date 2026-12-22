@@ -193,6 +193,7 @@ Session محافظت‌شده، validation حساب/کانال، crawl روز ج
 | `bootstrap/telegram_login.py` | Composition Root ورود صریح و prompt امن بدون Secret در CLI/log |
 | `bootstrap/telegram_validation.py` | اتصال validation غیرتعاملی Session/Premium/channel به Startup |
 | `bootstrap/text_ingestion.py` | orchestration یک Session؛ retry محدود validation/open، stop event، supervision taskهای حیاتی، heartbeat/publication/live پیش از crawl background و shutdown معکوس |
+| `bootstrap/runtime_recovery.py` | Runtime-only lifecycle recovery, bounded backoff delays, safe recovery events and operator signal handling |
 | `bootstrap/approval_bot.py` | long polling، delivery/sync/reconciliation worker، `/start`، callback و cleanup دقیق Bot/MongoDB |
 | `container_entrypoint.py` | Entry point container؛ نگاشت exit code دائمی `4` به توقف تمیز بدون restart و event `container_terminal_startup_failure` |
 | `bootstrap/publication_queue.py` | projection امن و read-only صف، لغو صریح، و recovery دقیق dry-run/clear/requeue برای failure اثبات‌شدهٔ pre-send همراه با درخواست sync صفحه‌کلید، بدون Telegram Session |

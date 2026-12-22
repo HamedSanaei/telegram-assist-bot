@@ -261,12 +261,14 @@ def test_unified_worker_builds_immediate_and_scheduled_over_shared_gateway(
         )
         task = asyncio.create_task(worker.run())
         await worker.wait_ready()
+        assert Heartbeat.beats == ["starting"]
+        worker.mark_operational()
         await asyncio.wait_for(Operational.completed.wait(), timeout=1)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         assert [item.action for item in Runner.instances] == ["immediate"]
         assert Operational.statuses == ["published", "native_scheduled"]
-        assert Heartbeat.beats == ["running", "stopped"]
+        assert Heartbeat.beats == ["starting", "running", "stopped"]
         assert [item.poll_seconds for item in Worker.instances] == [1.0, 1.0, 1.0]
         names = [cast("str", item["event_name"]) for item in emitted]
         assert "runtime_heartbeat_active" in names
@@ -283,6 +285,7 @@ def test_unified_worker_builds_immediate_and_scheduled_over_shared_gateway(
         )
         isolated_task = asyncio.create_task(isolated.run())
         await isolated.wait_ready()
+        isolated.mark_operational()
         for _attempt in range(100):
             if "published" in Operational.statuses:
                 break
@@ -322,13 +325,14 @@ def test_unified_worker_builds_immediate_and_scheduled_over_shared_gateway(
         )
         recovering_task = asyncio.create_task(recovering.run())
         await recovering.wait_ready()
+        recovering.mark_operational()
         await asyncio.wait_for(retry_sleeping.wait(), timeout=1)
         assert not recovering_task.done()
         assert Operational.statuses == ["published"]
         recovering_task.cancel()
         await asyncio.gather(recovering_task, return_exceptions=True)
         assert recovering_task.cancelled()
-        assert Heartbeat.beats == ["running", "stopped"]
+        assert Heartbeat.beats == ["starting", "running", "stopped"]
         assert any(
             item["event_name"] == "native_schedule_cycle_retry" for item in emitted
         )

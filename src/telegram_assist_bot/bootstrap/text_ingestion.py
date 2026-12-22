@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
+from functools import partial
 from pathlib import Path
 from random import random
+from time import monotonic
 from typing import TYPE_CHECKING, Protocol, Self, cast
 from uuid import uuid4
 
@@ -71,6 +73,7 @@ from telegram_assist_bot.bootstrap.runtime import (
     create_foundation_application,
     emit_startup_failure,
     startup_exit_code,
+    wait_for_shutdown,
 )
 from telegram_assist_bot.bootstrap.telegram_validation import validate_telegram_startup
 from telegram_assist_bot.domain.categories import Category
@@ -102,6 +105,9 @@ from telegram_assist_bot.infrastructure.telegram.user import (
     TelethonSessionAdapter,
     TelethonTextIngestionGateway,
 )
+from telegram_assist_bot.infrastructure.telegram.user.session_adapter import (
+    classify_telegram_session_failure,
+)
 from telegram_assist_bot.shared.config import LoadedConfiguration, LogLevel
 from telegram_assist_bot.shared.errors import StartupFailureClass
 from telegram_assist_bot.shared.retry import RetryPolicy, execute_with_retry
@@ -122,6 +128,14 @@ if TYPE_CHECKING:
     from telegram_assist_bot.shared.retry import AsyncSleeper, JitterSource
 
 
+TELETHON_DISCONNECT_TASK = "telethon-disconnected"
+"""Name of the task supervising the shared Telegram connection."""
+
+
+class TextIngestionCleanupError(RuntimeError):
+    """Report a failure to release the lifecycle's resources."""
+
+
 class TextIngestionStartupError(RuntimeError):
     """Report a safe failure before the text-ingestion lifecycle becomes ready.
 
@@ -137,10 +151,12 @@ class TextIngestionStartupError(RuntimeError):
         *,
         cause: BaseException | None = None,
         failure_class: StartupFailureClass = StartupFailureClass.TRANSIENT,
+        telegram_stage: str | None = None,
     ) -> None:
         """Retain a cause and its classification without copying its message."""
         super().__init__("Telegram text ingestion could not be started.")
         self.failure_class = failure_class
+        self.telegram_stage = telegram_stage
         if cause is not None:
             self.__cause__ = cause
 
@@ -150,9 +166,17 @@ class OperationalRuntimeError(RuntimeError):
 
     error_category = "transient"
 
-    def __init__(self, *, cause: BaseException | None = None) -> None:
-        """Retain the original task failure without exposing its message."""
+    def __init__(
+        self,
+        *,
+        cause: BaseException | None = None,
+        task_name: str | None = None,
+        clean_disconnect: bool = False,
+    ) -> None:
+        """Retain the task identity and cause without exposing error messages."""
         super().__init__("A critical operational runtime task stopped.")
+        self.task_name = task_name
+        self.clean_disconnect = clean_disconnect
         if cause is not None:
             self.__cause__ = cause
 
@@ -259,7 +283,11 @@ class RuntimeWorker(Protocol):
     """Describe one cancellation-safe operational background worker."""
 
     async def wait_ready(self) -> None:
-        """Wait until heartbeat and publication polling are both active."""
+        """Wait until the heartbeat store and publication worker are available."""
+        ...
+
+    def mark_operational(self) -> None:
+        """Allow the worker to advertise operational readiness."""
         ...
 
     async def run(self) -> None:
@@ -377,6 +405,7 @@ class TextIngestionApplication:
         if self._state is not _State.NEW:
             raise TextIngestionStartupError
         self._state = _State.STARTING
+        telegram_stage: str | None = None
         try:
             await self._dependencies.foundation.start(
                 configuration_path,
@@ -399,6 +428,7 @@ class TextIngestionApplication:
             )
             gateway = self._dependencies.gateway_factory(loaded)
             self._gateway = gateway
+            telegram_stage = "validation"
             try:
                 report = await execute_with_retry(
                     lambda: validate_telegram_startup(loaded.settings, gateway),
@@ -427,6 +457,7 @@ class TextIngestionApplication:
                         },
                     )
                 raise
+            telegram_stage = None
             logger.emit(
                 level=LogLevel.INFO,
                 event_name="telegram_validation_succeeded",
@@ -434,6 +465,7 @@ class TextIngestionApplication:
             )
             for validated in report.channels:
                 gateway.register_channel(validated.channel)
+            telegram_stage = "session_open"
             await execute_with_retry(
                 gateway.open,
                 operation_name="telegram_session_open",
@@ -443,6 +475,7 @@ class TextIngestionApplication:
                 sleeper=self._dependencies.sleeper,
                 jitter_source=self._dependencies.jitter_source,
             )
+            telegram_stage = None
             logger.emit(level=LogLevel.INFO, event_name="telegram_session_opened")
             disconnect_task: asyncio.Task[object] | None = None
             if self._dependencies.runtime_worker_factory is not None:
@@ -450,7 +483,7 @@ class TextIngestionApplication:
                 disconnect_task = cast_task(
                     asyncio.create_task(
                         runtime_gateway.wait_disconnected(),
-                        name="telethon-disconnected",
+                        name=TELETHON_DISCONNECT_TASK,
                     )
                 )
                 self._track_task(disconnect_task, critical=True)
@@ -667,6 +700,7 @@ class TextIngestionApplication:
                 readiness_task = asyncio.create_task(
                     operational_worker.wait_ready(), name="operational-readiness"
                 )
+                self._track_task(cast_task(readiness_task), critical=False)
                 startup_tasks: tuple[asyncio.Task[object], ...]
                 if disconnect_task is None:
                     startup_tasks = (tracked_publication, cast_task(readiness_task))
@@ -680,9 +714,7 @@ class TextIngestionApplication:
                     startup_tasks,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                completed_critical = next(
-                    (task for task in self._critical_tasks if task in done), None
-                )
+                completed_critical = self._completed_critical(done)
                 if completed_critical is not None:
                     readiness_task.cancel()
                     await asyncio.gather(readiness_task, return_exceptions=True)
@@ -691,6 +723,11 @@ class TextIngestionApplication:
                 for source in sources:
                     start_listener(source)
                 await asyncio.sleep(0)
+                completed_critical = self._completed_critical(
+                    {task for task in self._critical_tasks if task.done()}
+                )
+                if completed_critical is not None:
+                    await self._raise_unexpected_task(completed_critical)
                 logger.emit(
                     level=LogLevel.INFO,
                     event_name="live_ingestion_started",
@@ -703,6 +740,7 @@ class TextIngestionApplication:
                     self._track_task(cast_task(album_task), critical=True)
                 self._state = _State.READY
                 logger.emit(level=LogLevel.INFO, event_name="operational_runtime_ready")
+                operational_worker.mark_operational()
                 history_task = asyncio.create_task(
                     run_history_crawl(), name="telegram-history-crawl"
                 )
@@ -734,7 +772,7 @@ class TextIngestionApplication:
         except asyncio.CancelledError:
             self._set_shutdown_reason("requested")
             self._state = _State.FAILED
-            await self._cleanup()
+            await self.shutdown()
             raise
         except Exception as error:
             self._set_shutdown_reason("startup_failed")
@@ -744,12 +782,16 @@ class TextIngestionApplication:
                 if isinstance(error, TextIngestionStartupError)
                 else classify_startup_failure(error)
             )
+            if telegram_stage is not None and self._dependencies.runtime_worker_factory:
+                classification, _ = classify_telegram_session_failure(error)
+                if classification is not None and not classification.retryable:
+                    failure_class = StartupFailureClass.PERMANENT
             self._report_startup_failure(failure_class, error)
-            await self._cleanup()
+            await self.shutdown()
             if isinstance(error, TextIngestionStartupError):
                 raise
             raise TextIngestionStartupError(
-                cause=error, failure_class=failure_class
+                cause=error, failure_class=failure_class, telegram_stage=telegram_stage
             ) from error
 
     def _report_startup_failure(
@@ -763,6 +805,7 @@ class TextIngestionApplication:
                 self._dependencies.foundation.logger,
                 failure_class=failure_class,
                 error=error,
+                include_error_message=self._dependencies.runtime_worker_factory is None,
             )
 
     async def wait(self) -> None:
@@ -783,8 +826,9 @@ class TextIngestionApplication:
             )
             if stop_task in done:
                 return
-            completed = next(task for task in self._critical_tasks if task in done)
-            await self._raise_unexpected_task(completed)
+            completed = self._completed_critical(done)
+            if completed is not None:
+                await self._raise_unexpected_task(completed)
         finally:
             if not stop_task.done():
                 stop_task.cancel()
@@ -800,6 +844,20 @@ class TextIngestionApplication:
         if critical:
             self._critical_tasks.append(task)
 
+    def _completed_critical(
+        self,
+        done: set[asyncio.Task[object]],
+    ) -> asyncio.Task[object] | None:
+        # A simultaneous worker failure takes precedence over session recovery.
+        return next(
+            (
+                task
+                for task in self._critical_tasks
+                if task in done and task.get_name() != TELETHON_DISCONNECT_TASK
+            ),
+            next((task for task in self._critical_tasks if task in done), None),
+        )
+
     async def _raise_unexpected_task(self, task: asyncio.Task[object]) -> None:
         fields, original = _unexpected_task_details(task)
         task_name = task.get_name()
@@ -813,11 +871,16 @@ class TextIngestionApplication:
         )
         reason = (
             "telethon_disconnected"
-            if task_name == "telethon-disconnected"
+            if task_name == TELETHON_DISCONNECT_TASK
             else "critical_task_failed"
         )
         self._shutdown_reason = reason
-        failure = OperationalRuntimeError(cause=original)
+        failure = OperationalRuntimeError(
+            cause=original,
+            task_name=task_name,
+            clean_disconnect=task_name == TELETHON_DISCONNECT_TASK
+            and fields["completion_kind"] == "returned",
+        )
         raise failure from original
 
     def _set_shutdown_reason(self, reason: str) -> None:
@@ -829,31 +892,29 @@ class TextIngestionApplication:
         self.request_stop()
         if self._shutdown_task is None:
             self._shutdown_task = asyncio.create_task(self._cleanup())
-        await self._shutdown_task
+        await wait_for_shutdown(self._shutdown_task)
 
     async def _cleanup(self) -> None:
         if self._state is _State.STOPPED:
             return
         self._state = _State.STOPPING
         self._stop_event.set()
-        for task in reversed(self._listener_tasks):
-            if not task.done():
-                task.cancel()
-        if self._listener_tasks:
-            await asyncio.gather(*self._listener_tasks, return_exceptions=True)
+        async with AsyncExitStack() as cleanup:
+            if self._foundation_owned:
+                cleanup.push_async_callback(
+                    self._dependencies.foundation.shutdown,
+                    reason=self._shutdown_reason or "requested",
+                )
+            if self._gateway is not None:
+                cleanup.push_async_callback(self._gateway.close)
+            for subscription in self._subscriptions:
+                cleanup.push_async_callback(subscription.close)
+            await _drain_tasks(list(reversed(self._listener_tasks)))
         self._listener_tasks.clear()
         self._critical_tasks.clear()
-        for subscription in reversed(self._subscriptions):
-            await subscription.close()
         self._subscriptions.clear()
-        if self._gateway is not None:
-            await self._gateway.close()
-            self._gateway = None
-        if self._foundation_owned:
-            await self._dependencies.foundation.shutdown(
-                reason=self._shutdown_reason or "requested"
-            )
-            self._foundation_owned = False
+        self._gateway = None
+        self._foundation_owned = False
         self._state = _State.STOPPED
 
     async def _run_album_finalizer(self) -> None:
@@ -878,6 +939,18 @@ class TextIngestionApplication:
                 error=safe_error,
             )
             raise safe_error from error
+
+
+async def _drain_tasks(tasks: list[asyncio.Task[object]]) -> None:
+    pending = {task for task in tasks if not task.done()}
+    for task in pending:
+        task.cancel()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for task, result in zip(tasks, results, strict=True):
+        if isinstance(result, TextIngestionCleanupError) or (
+            task in pending and isinstance(result, Exception)
+        ):
+            raise TextIngestionCleanupError from result
 
 
 def cast_task(task: asyncio.Task[object]) -> asyncio.Task[object]:
@@ -1085,6 +1158,8 @@ async def _create_publication_worker(
     report: TelegramValidationReport,
     gateway: TextIngestionGateway,
     foundation: FoundationLifecycle,
+    *,
+    heartbeat_id: str | None = None,
 ) -> RuntimeWorker:
     """Wire immediate and native scheduling over the ingestion-owned client."""
     settings = loaded.settings
@@ -1131,6 +1206,7 @@ async def _create_publication_worker(
     operational = MongoOperationalApprovalRepository(preparations, deliveries)
     owner = f"runtime-{uuid4().hex}"
     heartbeat = MongoRuntimeHeartbeatRepository(database["runtime_heartbeats"])
+    heartbeat_owner = heartbeat_id or owner
     publishing = settings.publishing
     publication = PublishImmediately(
         publication_repository,
@@ -1583,11 +1659,16 @@ async def _create_publication_worker(
         run_native_once, poll_seconds=native_poll_seconds
     )
     ready = asyncio.Event()
+    operational_ready = asyncio.Event()
 
     class OperationalWorker:
         async def wait_ready(self) -> None:
-            """Wait until the first heartbeat and publication loop are active."""
+            """Wait until heartbeat storage and publication polling are available."""
             await ready.wait()
+
+        def mark_operational(self) -> None:
+            """Publish healthy heartbeats after the application declares readiness."""
+            operational_ready.set()
 
         async def run(self) -> None:
             """Supervise heartbeat and publication as independent critical tasks."""
@@ -1600,7 +1681,15 @@ async def _create_publication_worker(
 
             async def pulse() -> None:
                 await heartbeat.beat(
-                    owner,
+                    heartbeat_owner,
+                    started_at=started_at,
+                    now=datetime.now(UTC),
+                    status="starting",
+                )
+                heartbeat_ready.set()
+                await operational_ready.wait()
+                await heartbeat.beat(
+                    heartbeat_owner,
                     started_at=started_at,
                     now=datetime.now(UTC),
                     status="running",
@@ -1608,11 +1697,10 @@ async def _create_publication_worker(
                 owned_foundation.logger.emit(
                     level=LogLevel.INFO, event_name="runtime_heartbeat_active"
                 )
-                heartbeat_ready.set()
                 while True:
                     await asyncio.sleep(heartbeat_interval)
                     await heartbeat.beat(
-                        owner,
+                        heartbeat_owner,
                         started_at=started_at,
                         now=datetime.now(UTC),
                         status="running",
@@ -1710,15 +1798,17 @@ async def _create_publication_worker(
                 tasks.extend(ai_worker_tasks)
                 if readiness_marker is not None:
                     tasks.append(readiness_marker)
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                if ai_session is not None:
-                    await ai_session.close()
+                try:
+                    await _drain_tasks([cast_task(task) for task in tasks])
+                finally:
+                    if ai_session is not None:
+                        try:
+                            await ai_session.close()
+                        except Exception as error:
+                            raise TextIngestionCleanupError from error
                 try:
                     await heartbeat.beat(
-                        owner,
+                        heartbeat_owner,
                         started_at=started_at,
                         now=datetime.now(UTC),
                         status="stopped",
@@ -1734,7 +1824,7 @@ async def _create_publication_worker(
 
 
 def create_operational_runtime_application(
-    *, sink: EventSink
+    *, sink: EventSink, heartbeat_id: str | None = None
 ) -> TextIngestionApplication:
     """Build full ingestion and publication under one User API session owner."""
     dependencies = TextIngestionDependencies(
@@ -1745,10 +1835,53 @@ def create_operational_runtime_application(
         sleeper=asyncio.sleep,
         jitter_source=random,
         runtime_ingestor_factory=_create_runtime_ingestor,
-        runtime_worker_factory=_create_publication_worker,
+        runtime_worker_factory=partial(
+            _create_publication_worker, heartbeat_id=heartbeat_id
+        ),
         checkpoint_factory=_create_history_checkpoints,
     )
     return TextIngestionApplication(dependencies)
+
+
+async def run_ingestion_lifecycle(
+    application: TextIngestionApplication,
+    configuration_path: Path,
+    *,
+    environ: Mapping[str, str],
+    on_ready: Callable[[], None] | None = None,
+    monotonic_clock: Callable[[], float] = monotonic,
+) -> tuple[Exception | None, float]:
+    """Return the lifecycle failure and ready uptime after releasing ownership."""
+    ready_at: float | None = None
+    uptime = 0.0
+    error: Exception | None = None
+    try:
+        await application.start(configuration_path, environ=environ)
+        ready_at = monotonic_clock()
+        if on_ready is not None:
+            on_ready()
+        await application.wait()
+    except Exception as failure:  # noqa: BLE001 - preserve the typed lifecycle outcome.
+        error = failure
+        if ready_at is not None:
+            uptime = monotonic_clock() - ready_at
+    finally:
+        try:
+            await application.shutdown()
+        except Exception as cleanup_error:
+            raise TextIngestionCleanupError from cleanup_error
+    return error, uptime
+
+
+def ingestion_exit_code(error: Exception | None) -> FoundationExitCode:
+    """Map a finished ingestion lifecycle to its existing process exit contract."""
+    if error is None:
+        return FoundationExitCode.SUCCESS
+    if isinstance(error, TextIngestionStartupError):
+        if isinstance(error.__cause__, FoundationStartupError):
+            return error.__cause__.exit_code
+        return startup_exit_code(error.failure_class)
+    return FoundationExitCode.INFRASTRUCTURE_ERROR
 
 
 async def run_text_ingestion_application(
@@ -1757,35 +1890,27 @@ async def run_text_ingestion_application(
     *,
     environ: Mapping[str, str],
 ) -> FoundationExitCode:
-    """Run until listeners finish or cancellation, then always shut down."""
+    """Run the single-lifecycle ingestion CLI commands."""
     try:
-        await application.start(configuration_path, environ=environ)
-        await application.wait()
-    except asyncio.CancelledError:
-        await application.shutdown()
-        raise
-    except TextIngestionStartupError as error:
-        await application.shutdown()
-        if isinstance(error.__cause__, FoundationStartupError):
-            return error.__cause__.exit_code
-        if error.failure_class is StartupFailureClass.PERMANENT:
-            return startup_exit_code(error.failure_class)
+        error, _ = await run_ingestion_lifecycle(
+            application, configuration_path, environ=environ
+        )
+    except TextIngestionCleanupError:
         return FoundationExitCode.INFRASTRUCTURE_ERROR
-    except Exception:  # noqa: BLE001 - safe long-running CLI boundary.
-        await application.shutdown()
-        return FoundationExitCode.INFRASTRUCTURE_ERROR
-    await application.shutdown()
-    return FoundationExitCode.SUCCESS
+    return ingestion_exit_code(error)
 
 
 __all__ = (
     "FoundationLifecycle",
     "SystemClock",
     "TextIngestionApplication",
+    "TextIngestionCleanupError",
     "TextIngestionDependencies",
     "TextIngestionGateway",
     "TextIngestionStartupError",
     "create_operational_runtime_application",
     "create_text_ingestion_application",
+    "ingestion_exit_code",
+    "run_ingestion_lifecycle",
     "run_text_ingestion_application",
 )

@@ -339,6 +339,16 @@ exception message یا payload را ثبت نمی‌کند.
 receipt را ابتدا ذخیره و سپس همان IDها را حذف می‌کند. reconciliation حضور کامل،
 لغو خارجی، ناپدیدشدن پس از due و Album ناقص را بدون ادعای قطعی انتشار تفکیک می‌کند.
 
+The `runtime` CLI owns Telegram lifecycle recovery (T105). It waits for the
+shared client, subscriptions, workers and foundation to shut down before it
+creates a fresh application. A typed startup stage or exhausted disconnect
+identifies failures eligible for recovery. Permanent session errors keep the
+terminal exit contract. Unknown failures, cleanup failures and unrelated
+critical workers keep bounded container recovery. Each process reuses its
+MongoDB heartbeat record across lifecycles, advertising `starting` until
+operational readiness, then `running` and finally `stopped`. Publication lease
+owners remain lifecycle-specific.
+
 Native scheduling recovery (T104) wraps the complete execute/reconcile cycle in
 `bootstrap/native_scheduling.py`, including MongoDB claims outside the use case's
 operation handlers. Only known driver transport failures, Telegram server/timeouts,
