@@ -411,17 +411,19 @@ restores only the existing identity-checked runtime after host/Docker starts;
 it does not add an unbounded process restart loop. The marker makes legacy boot
 recovery start only the other services, never this runtime.
 
-The runtime process recovers from recognized Telegram startup transport failures
-and exhausted Telethon disconnects after releasing its tasks, session and MongoDB
-client. Recovery uses jittered delays starting at 15 seconds and capped at five
-minutes. The runtime honors Telegram FloodWait as a minimum on both bounded
-startup retries and lifecycle retries. Five minutes of operational readiness
-reset backoff. A short disconnect repaired by Telethon keeps the current
-runtime lifecycle.
+Indefinite runtime recovery applies only to positively identified transient
+Telegram failures. The process releases its tasks, session and MongoDB client
+before each replacement. Recovery uses jittered delays starting at 15 seconds
+and capped at five minutes. The runtime honors Telegram FloodWait as a minimum
+on both bounded startup retries and lifecycle retries. Five minutes of
+operational readiness reset backoff. A short disconnect repaired by Telethon
+keeps the current runtime lifecycle.
 
-Telethon can report `AuthKeyNotFound` when a server has temporarily forgotten
-the session key. This takes the bounded infrastructure exit and preserves the
-session file. Confirmed authorization failures retain the terminal exit.
+An ambiguous `AuthKeyNotFound` or other unknown failure takes the bounded
+infrastructure exit, preserving the session file and relying on Docker's
+`on-failure:20` policy. If that budget is exhausted, the runtime can remain
+stopped until an operator or a configured host recovery event starts it.
+Confirmed authorization failures retain the terminal exit.
 
 Compare `docker compose ps --all runtime`, runtime logs and heartbeat freshness
 when diagnosing an outage. A running container can be waiting to reconnect.
@@ -434,8 +436,8 @@ records a deliberate terminal exit. The oneshot unit's `active (exited)` status
 only describes its Compose invocation. Check the actual installed unit before
 changing ownership, since an instance can still use a legacy whole-stack unit.
 
-Recovery resumes the configured history window, checkpoints and durable jobs.
-An outage longer than the history window can leave older source posts outside
+Recovery uses the existing, unchanged history window, checkpoints and durable
+jobs. An outage longer than the window can leave older source posts outside
 automatic collection. Existing uncertain publication outcomes retain their
 reconciliation and operator-review rules.
 

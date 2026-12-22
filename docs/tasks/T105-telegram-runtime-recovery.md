@@ -1,7 +1,7 @@
 # T105 — Recover the operational runtime after a prolonged Telegram outage
 
 ## Status
-Completed locally. Production rollout and live Docker checks are separate.
+Implementation verified by Quality CI. Live Telegram recovery and production deployment remain unverified.
 
 ## Goal
 Resolve [issue #17](https://github.com/HamedSanaei/telegram-assist-bot/issues/17)
@@ -26,9 +26,13 @@ cleanup. Retain existing terminal exit codes and cancellation behavior.
 
 ## Acceptance criteria
 - More than 20 failed startup cycles can precede automatic operational recovery.
-- Only recognized Telegram transport, timeout and rate-limit failures or an
-  unexpected clean disconnect recycle the lifecycle. Terminal and unknown
-  failures keep their existing exit contracts.
+- Indefinite runtime recovery is limited to positively identified transient
+  Telegram failures, including unexpected clean disconnects classified as
+  transient. Ambiguous `AuthKeyNotFound` errors and unknown failures keep
+  bounded Docker recovery and may exhaust its restart budget. Confirmed
+  terminal failures keep their existing exit contract.
+- The existing history recovery window is unchanged. Older posts can fall
+  outside automatic catch-up after a longer outage.
 - Each lifecycle drains its tasks and releases the session before another starts.
   Stabilization resets backoff only after five minutes of operational readiness.
 - The existing heartbeat indicates operational readiness and becomes inactive on
@@ -91,5 +95,14 @@ The updated Linux Python 3.12 suite with MongoDB 7.0.32 passed 2,274 tests
 enabled. Ruff, mypy, lockfile, text and whitespace checks passed. The full
 locked Linux secret hook passed after refreshing line numbers and metadata.
 Finding identities and detector settings are unchanged. Wheel and sdist
-validation and a clean wheel import passed. Hosted matrix results for the
-updated commit and production readiness remain separate.
+validation and a clean wheel import passed.
+
+## Hosted verification
+
+All four jobs in [Quality CI on implementation commit `7819e04`](https://github.com/HamedSanaei/telegram-assist-bot/actions/runs/50988619504)
+passed. Python 3.12, 3.13 and 3.14 each passed 2,274 tests with three live tests
+deselected. The Docker and installer acceptance job also passed.
+
+These automated checks exercised simulated Telegram failures and deployment
+tooling. Recovery against live Telegram and production deployment remain
+unverified.

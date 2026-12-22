@@ -341,10 +341,11 @@ receipt را ابتدا ذخیره و سپس همان IDها را حذف می‌
 
 The `runtime` CLI owns Telegram lifecycle recovery (T105). It waits for the
 shared client, subscriptions, workers and foundation to shut down before it
-creates a fresh application. A typed startup stage or exhausted disconnect
-identifies failures eligible for recovery. Permanent session errors keep the
-terminal exit contract. Unknown failures, cleanup failures and unrelated
-critical workers keep bounded container recovery. Each process reuses its
+creates a fresh application. Indefinite lifecycle recovery is limited to
+positively identified transient Telegram failures. Permanent session errors
+keep the terminal exit contract. Ambiguous `AuthKeyNotFound`, unknown errors,
+cleanup failures and unrelated critical worker failures rely on bounded
+Docker recovery and can exhaust its restart budget. Each process reuses its
 MongoDB heartbeat record across lifecycles, advertising `starting` until
 operational readiness, then `running` and finally `stopped`. Publication lease
 owners remain lifecycle-specific.

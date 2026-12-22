@@ -3,8 +3,8 @@
 - **Current milestone:** Milestone 15 — Production Incident Hardening.
 - **Active task:** None.
 - **Last completed task:** [T105 — Telegram runtime recovery](tasks/T105-telegram-runtime-recovery.md).
-- **Known blockers:** Awaiting GitHub Quality on the updated draft. Production rollout is separate.
-- **Known failing tests:** None on the final local runs.
-- **Last verified commit:** `e69bb1a` plus the locally verified T105 review fixes. Linux Python 3.12 with local MongoDB passed 2,274 non-live tests at 90.38% total coverage with branches enabled.
+- **Known blockers:** None for review. Live Telegram recovery and production deployment remain unverified.
+- **Known failing tests:** None in the verified Quality run.
+- **Last verified implementation commit:** `7819e04`. All four [Quality jobs](https://github.com/HamedSanaei/telegram-assist-bot/actions/runs/50988619504) passed. Each Python version (3.12, 3.13, and 3.14) passed 2,274 tests with three live tests deselected.
 - **Last verified release:** `d5f0448` / `v1.1.6`.
-- **Next recommended action:** Review GitHub Quality on the updated T105 draft before preparing a scoped runtime release.
+- **Next recommended action:** Review PR #18. Production rollout requires separate verification.
