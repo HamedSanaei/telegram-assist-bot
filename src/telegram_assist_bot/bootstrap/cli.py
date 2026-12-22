@@ -75,6 +75,10 @@ from telegram_assist_bot.bootstrap.runtime import (
     JsonLineEventSink,
     create_foundation_application,
 )
+from telegram_assist_bot.bootstrap.runtime_recovery import (
+    cancel_runtime_on_signal,
+    run_operational_runtime,
+)
 from telegram_assist_bot.bootstrap.telegram_login import run_telegram_login
 from telegram_assist_bot.bootstrap.text_ingestion import (
     create_operational_runtime_application,
@@ -562,14 +566,31 @@ def main(
             )
         )
     elif arguments.command == "runtime":
-        runtime_application = create_operational_runtime_application(sink=sink)
-        exit_code = asyncio.run(
-            run_text_ingestion_application(
-                runtime_application,
-                configuration_path,
-                environ=environment_snapshot,
-            )
+        heartbeat_id = f"runtime-{uuid4().hex}"
+        recovery_logger = StructuredLogger(
+            sink=sink,
+            clock=_utc_now,
+            redactor=redactor,
+            minimum_level=LogLevel.INFO,
         )
+
+        async def run_runtime() -> FoundationExitCode:
+            with cancel_runtime_on_signal() as signal_received:
+                try:
+                    return await run_operational_runtime(
+                        lambda: create_operational_runtime_application(
+                            sink=sink, heartbeat_id=heartbeat_id
+                        ),
+                        configuration_path,
+                        environ=environment_snapshot,
+                        logger=recovery_logger,
+                    )
+                except asyncio.CancelledError:
+                    if not signal_received():
+                        raise
+                    return FoundationExitCode.SUCCESS
+
+        exit_code = asyncio.run(run_runtime())
     elif arguments.command == "publication-queue":
         rows = asyncio.run(
             inspect_publication_queue(

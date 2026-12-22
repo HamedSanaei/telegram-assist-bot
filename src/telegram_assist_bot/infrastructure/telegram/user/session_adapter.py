@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import importlib
 import os
-from contextlib import suppress
+import socket
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
@@ -14,14 +16,19 @@ from typing import TYPE_CHECKING, Protocol, TextIO, cast
 from telethon import TelegramClient  # type: ignore[import-untyped]
 from telethon import utils as telethon_utils
 from telethon.errors import (  # type: ignore[import-untyped]
+    AuthKeyDuplicatedError,
     AuthKeyUnregisteredError,
     ChannelPrivateError,
+    ChatAdminRequiredError,
     FloodWaitError,
+    ForbiddenError,
     PasswordHashInvalidError,
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
     RPCError,
+    ServerError,
     SessionPasswordNeededError,
+    TimedOutError,
     UnauthorizedError,
     UsernameInvalidError,
     UsernameNotOccupiedError,
@@ -46,10 +53,112 @@ from telegram_assist_bot.application.ports import (
     TelegramSessionStatus,
     TelegramTransientError,
 )
+from telegram_assist_bot.shared.errors import (
+    ErrorCategory,
+    ErrorClassification,
+    StartupFailureClass,
+    classify_declared_failure,
+    classify_error,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from types import TracebackType
+
+
+# An unrecognized key or an unspecified 406 does not confirm revocation.
+_CONFIRMED_AUTH_ERRORS = (AuthKeyDuplicatedError, UnauthorizedError)
+_NETWORK_ERRNOS = frozenset(
+    {
+        errno.ECONNABORTED,
+        errno.ECONNREFUSED,
+        errno.ECONNRESET,
+        errno.EHOSTUNREACH,
+        errno.ENETDOWN,
+        errno.ENETUNREACH,
+        errno.EPIPE,
+        errno.ETIMEDOUT,
+    }
+)
+
+
+class TelegramSessionCleanupError(RuntimeError):
+    """Indicate that the client could not be closed safely."""
+
+
+def classify_telegram_session_failure(
+    error: BaseException,
+) -> tuple[ErrorClassification | None, float]:
+    """Recognize temporary/terminal session errors and any explicit retry delay.
+
+    Inspect causes even when an adapter advertises a transient category. A generic
+    wrapper over an unknown failure is insufficient evidence for outer recovery.
+    """
+    classified: ErrorClassification | None = None
+    retry_after = 0.0
+    unknown = False
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None:
+        if id(current) in seen:
+            return None, 0
+        seen.add(id(current))
+        if isinstance(current, TelegramSessionCleanupError):
+            return None, 0
+        if isinstance(current, _CONFIRMED_AUTH_ERRORS):
+            return ErrorClassification(ErrorCategory.AUTHORIZATION, False), 0
+        if isinstance(
+            current,
+            (
+                ForbiddenError,
+                ChannelPrivateError,
+                ChatAdminRequiredError,
+                PermissionError,
+            ),
+        ):
+            return ErrorClassification(ErrorCategory.PERMISSION, False), 0
+        if classify_declared_failure(current) is StartupFailureClass.PERMANENT:
+            return classify_error(current), 0
+
+        # Keep the outer category (e.g. timeout), but verify its underlying cause.
+        if isinstance(current, TelegramRateLimitError):
+            retry_after = max(retry_after, current.retry_after_seconds)
+            category = ErrorCategory.RATE_LIMIT
+        elif isinstance(current, FloodWaitError):
+            retry_after = max(retry_after, float(current.seconds))
+            category = ErrorCategory.RATE_LIMIT
+        elif isinstance(
+            current, (TimeoutError, TimedOutError, TelegramOperationTimeoutError)
+        ):
+            category = ErrorCategory.TIMEOUT
+        elif (
+            isinstance(current, (ConnectionError, ServerError))
+            or (isinstance(current, OSError) and current.errno in _NETWORK_ERRNOS)
+            or (
+                isinstance(current, socket.gaierror)
+                and current.errno == socket.EAI_AGAIN
+            )
+        ):
+            category = ErrorCategory.TRANSIENT
+        else:
+            if not isinstance(current, TelegramTransientError):
+                unknown = True
+            category = None
+        if category is not None and (
+            classified is None or category is ErrorCategory.RATE_LIMIT
+        ):
+            classified = ErrorClassification(category, True)
+
+        cause = current.__cause__
+        if cause is None and not current.__suppress_context__:
+            cause = current.__context__
+        if isinstance(current, TimeoutError) and isinstance(
+            cause, asyncio.CancelledError
+        ):
+            break  # asyncio.timeout uses cancellation internally.
+        current = cause
+
+    return (None, 0) if unknown else (classified, retry_after)
 
 
 class TelethonClientProtocol(Protocol):
@@ -281,18 +390,21 @@ class TelethonSessionAdapter:
         if not self.session_path.exists():
             raise TelegramSessionInvalidError
         await self._acquire_lock()
-        client = self._create_client()
-        self._client = client
         try:
+            client = cast("TelethonValidationClientProtocol", self._create_client())
+            self._client = client
             await self._bounded(client.connect())
-            if not await self._bounded(client.is_user_authorized()):
+            # Telethon's is_user_authorized() converts RPC errors to False.
+            if await self._bounded(client.get_me()) is None:
                 raise TelegramSessionInvalidError
-        except TelegramSessionInvalidError:
-            await self.abort_login()
+        except asyncio.CancelledError:
+            await self.close()
             raise
         except Exception as error:
-            await self.abort_login()
-            raise self._map_error(error) from error
+            await self.close()
+            if isinstance(error, TelegramGatewayError):
+                raise
+            raise self._map_error(error, noninteractive=True) from error
         return client
 
     async def inspect_session(self) -> TelegramSessionStatus:
@@ -323,101 +435,103 @@ class TelethonSessionAdapter:
         """Validate authorization and return only account ID and Premium status."""
         if not self.session_path.exists():
             raise TelegramSessionInvalidError
-        await self._acquire_lock()
-        client = cast(
-            "TelethonValidationClientProtocol",
-            self._create_client(),
-        )
-        try:
-            await self._bounded(client.connect())
-            if not await self._bounded(client.is_user_authorized()):
-                raise TelegramSessionInvalidError
-            account = await self._bounded(client.get_me())
-            if account is None:
-                raise TelegramSessionInvalidError
-            account_id = getattr(account, "id", None)
-            premium = getattr(account, "premium", False)
-            if (
-                type(account_id) is not int
-                or account_id <= 0
-                or type(premium) is not bool
-            ):
-                raise TelegramSessionInvalidError
-            return TelegramAccount(account_id=account_id, is_premium=premium)
-        except TelegramSessionInvalidError:
-            raise
-        except Exception as error:
-            raise self._map_error(error) from error
-        finally:
-            await self._disconnect_best_effort(client)
-            self._release_lock()
+        async with self._validation_client() as client:
+            try:
+                await self._bounded(client.connect())
+                account = await self._bounded(client.get_me())
+                if account is None:
+                    raise TelegramSessionInvalidError
+                account_id = getattr(account, "id", None)
+                premium = getattr(account, "premium", False)
+                if (
+                    type(account_id) is not int
+                    or account_id <= 0
+                    or type(premium) is not bool
+                ):
+                    raise TelegramSessionInvalidError
+                return TelegramAccount(account_id=account_id, is_premium=premium)
+            except TelegramGatewayError:
+                raise
+            except Exception as error:
+                raise self._map_error(error, noninteractive=True) from error
 
     async def resolve_channel(
         self,
         reference: TelegramChannelReference,
     ) -> ResolvedTelegramChannel:
         """Resolve canonical identity and permissions without history or send."""
-        await self._acquire_lock()
-        client = cast(
-            "TelethonValidationClientProtocol",
-            self._create_client(),
-        )
-        try:
-            await self._bounded(client.connect())
-            if not await self._bounded(client.is_user_authorized()):
-                raise TelegramSessionInvalidError
-            identifier: str | int | None = (
-                reference.configured_username.removeprefix("@")
-                if reference.configured_username is not None
-                else reference.configured_channel_id
-            )
-            if identifier is None:
-                raise AssertionError("validated channel reference has no identifier")
-            entity = await self._bounded(client.get_entity(identifier))
-            channel_id = self.peer_id_resolver(entity)
-            if type(channel_id) is not int or channel_id == 0:
-                raise TelegramChannelNotFoundError
-            username = getattr(entity, "username", None)
-            title = getattr(entity, "title", None)
-            if username is not None and type(username) is not str:
-                username = None
-            usernames = self._active_usernames(entity, username)
-            if type(title) is not str or not title or title.isspace():
-                title = reference.config_name
-            can_read = type(entity).__name__ != "ChannelForbidden"
-            if reference.role is TelegramChannelRole.SOURCE:
-                can_publish = False
-            else:
-                try:
-                    permissions = await self._bounded(
-                        client.get_permissions(entity, "me")
+        async with self._validation_client() as client:
+            try:
+                await self._bounded(client.connect())
+                if await self._bounded(client.get_me()) is None:
+                    raise TelegramSessionInvalidError
+                identifier: str | int | None = (
+                    reference.configured_username.removeprefix("@")
+                    if reference.configured_username is not None
+                    else reference.configured_channel_id
+                )
+                if identifier is None:
+                    raise AssertionError(
+                        "validated channel reference has no identifier"
                     )
-                except UserNotParticipantError:
+                entity = await self._bounded(client.get_entity(identifier))
+                channel_id = self.peer_id_resolver(entity)
+                if type(channel_id) is not int or channel_id == 0:
+                    raise TelegramChannelNotFoundError
+                username = getattr(entity, "username", None)
+                title = getattr(entity, "title", None)
+                if username is not None and type(username) is not str:
+                    username = None
+                usernames = self._active_usernames(entity, username)
+                if type(title) is not str or not title or title.isspace():
+                    title = reference.config_name
+                can_read = type(entity).__name__ != "ChannelForbidden"
+                if reference.role is TelegramChannelRole.SOURCE:
                     can_publish = False
                 else:
-                    can_publish = bool(
-                        getattr(permissions, "is_creator", False)
-                        or getattr(permissions, "post_messages", False)
-                    )
-            return ResolvedTelegramChannel(
-                channel_id=channel_id,
-                username=username,
-                display_name=title,
-                can_read=can_read,
-                can_publish=can_publish,
-                usernames=usernames,
-            )
-        except (UsernameInvalidError, UsernameNotOccupiedError, ValueError) as error:
-            raise TelegramChannelNotFoundError(cause=error) from error
-        except ChannelPrivateError as error:
-            raise TelegramChannelPermissionError(cause=error) from error
-        except TelegramGatewayError:
-            raise
-        except Exception as error:
-            raise self._map_error(error) from error
+                    try:
+                        permissions = await self._bounded(
+                            client.get_permissions(entity, "me")
+                        )
+                    except UserNotParticipantError:
+                        can_publish = False
+                    else:
+                        can_publish = bool(
+                            getattr(permissions, "is_creator", False)
+                            or getattr(permissions, "post_messages", False)
+                        )
+                return ResolvedTelegramChannel(
+                    channel_id=channel_id,
+                    username=username,
+                    display_name=title,
+                    can_read=can_read,
+                    can_publish=can_publish,
+                    usernames=usernames,
+                )
+            except (
+                UsernameInvalidError,
+                UsernameNotOccupiedError,
+                ValueError,
+            ) as error:
+                raise TelegramChannelNotFoundError(cause=error) from error
+            except ChannelPrivateError as error:
+                raise TelegramChannelPermissionError(cause=error) from error
+            except TelegramGatewayError:
+                raise
+            except Exception as error:
+                raise self._map_error(error, noninteractive=True) from error
+
+    @asynccontextmanager
+    async def _validation_client(
+        self,
+    ) -> AsyncIterator[TelethonValidationClientProtocol]:
+        await self._acquire_lock()
+        try:
+            client = cast("TelethonValidationClientProtocol", self._create_client())
+            self._client = client
+            yield client
         finally:
-            await self._disconnect_best_effort(client)
-            self._release_lock()
+            await self.close()
 
     async def begin_login(self, phone_number: str) -> None:
         """Acquire mutation ownership and request one verification code."""
@@ -475,7 +589,14 @@ class TelethonSessionAdapter:
 
     async def close(self) -> None:
         """Close any pending client and release the session lock idempotently."""
-        await self.abort_login()
+        if self._client is not None:
+            try:
+                await self._bounded(self._client.disconnect())
+            except Exception as error:
+                raise TelegramSessionCleanupError from error
+            self._client = None
+        self._phone_number = None
+        self._release_lock()
 
     async def wait_disconnected(self) -> None:
         """Wait for the already-owned client to disconnect without opening another."""
@@ -520,6 +641,11 @@ class TelethonSessionAdapter:
             async with asyncio.timeout(float(self.timeout_seconds)):
                 return await operation
         except TimeoutError as error:
+            # The timeout context already consumed its own cancellation. Keep
+            # the timeout as the cause so the bounded retry sees a timeout.
+            if isinstance(error.__cause__, asyncio.CancelledError):
+                error.__cause__ = None
+                error.__context__ = None
             raise TelegramOperationTimeoutError(cause=error) from error
 
     async def _acquire_lock(self) -> None:
@@ -586,14 +712,16 @@ class TelethonSessionAdapter:
             path.chmod(mode)
 
     @staticmethod
-    def _map_error(error: Exception) -> Exception:
+    def _map_error(error: Exception, *, noninteractive: bool = False) -> Exception:
         if isinstance(
             error, (TelegramOperationTimeoutError, TelegramSessionInvalidError)
         ):
             return error
         if isinstance(error, FloodWaitError):
             return TelegramRateLimitError(max(0, int(error.seconds)), cause=error)
-        if isinstance(error, (AuthKeyUnregisteredError, UnauthorizedError)):
+        if isinstance(error, UnauthorizedError) or (
+            noninteractive and isinstance(error, _CONFIRMED_AUTH_ERRORS)
+        ):
             return TelegramSessionInvalidError(cause=error)
         if isinstance(error, (ConnectionError, OSError)):
             return TelegramTransientError(cause=error)
@@ -603,8 +731,10 @@ class TelethonSessionAdapter:
 
 
 __all__ = (
+    "TelegramSessionCleanupError",
     "TelethonClientFactory",
     "TelethonClientProtocol",
     "TelethonSessionAdapter",
+    "classify_telegram_session_failure",
     "create_telethon_client",
 )

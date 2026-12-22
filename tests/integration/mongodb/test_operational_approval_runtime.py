@@ -72,6 +72,19 @@ def test_runtime_heartbeat_freshness_and_staleness(
             assert not await repository.is_active(
                 now=now + timedelta(seconds=17), stale_after_seconds=15
             )
+            restarted = now + timedelta(minutes=5)
+            await repository.beat(
+                "runtime-safe-id",
+                started_at=restarted,
+                now=restarted,
+                status="starting",
+            )
+            assert not await repository.is_active(now=restarted, stale_after_seconds=15)
+            await repository.beat(
+                "runtime-safe-id", started_at=restarted, now=restarted, status="running"
+            )
+            assert await repository.is_active(now=restarted, stale_after_seconds=15)
+            assert await collection.count_documents({}) == 1
         finally:
             await client.close()
 

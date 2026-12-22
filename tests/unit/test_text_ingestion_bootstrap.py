@@ -24,6 +24,7 @@ from telegram_assist_bot.application.ports import (
     TelegramChannelReference,
     TelegramHistoryPage,
     TelegramHistoryQuery,
+    TelegramOperationTimeoutError,
     TelegramTextMessage,
     TelegramTransientError,
 )
@@ -35,6 +36,7 @@ from telegram_assist_bot.bootstrap.runtime import (
     FoundationConfigurationError,
     FoundationExitCode,
 )
+from telegram_assist_bot.bootstrap.runtime_recovery import run_operational_runtime
 from telegram_assist_bot.bootstrap.text_ingestion import (
     OperationalRuntimeError,
     SystemClock,
@@ -568,6 +570,9 @@ class CriticalRuntimeWorker:
 
     async def wait_ready(self) -> None:
         await self.ready.wait()
+
+    def mark_operational(self) -> None:
+        self.order.append("operational")
 
     async def run(self) -> None:
         self.order.extend(("heartbeat_active", "publication_started"))
@@ -1245,3 +1250,151 @@ def test_permanent_source_failure_visits_next_source_without_whole_crawl_retry()
         assert gateway.close_calls == foundation.shutdown_calls == 1
 
     run(scenario())
+
+
+@pytest.mark.parametrize("jitter", [0.0, 0.5, 1.0])
+def test_runtime_recovers_after_more_than_twenty_failed_lifecycles(
+    jitter: float,
+) -> None:
+    async def scenario() -> None:
+        foundation, sink, order = setup()
+        lifecycles: list[
+            tuple[
+                RuntimeGateway,
+                Foundation,
+                CriticalRuntimeWorker,
+                TextIngestionApplication,
+            ]
+        ] = []
+        delays: list[float] = []
+        now = 0.0
+        readiness: asyncio.Queue[int] = asyncio.Queue()
+
+        async def sleep(delay: float) -> None:
+            nonlocal now
+            gateway, resources, worker, _ = lifecycles[-1]
+            assert gateway.close_calls == resources.shutdown_calls == 1
+            if gateway.subscription is not None:
+                assert gateway.subscription.close_calls == 1
+                assert worker.stopped.is_set()
+            delays.append(delay)
+            now += delay
+            await asyncio.sleep(0)
+
+        def create() -> TextIngestionApplication:
+            cycle = len(lifecycles)
+            if lifecycles:
+                assert lifecycles[-1][0].close_calls == 1
+
+            class OutageGateway(RuntimeGateway):
+                async def validate_account(self) -> TelegramAccount:
+                    if 1 <= cycle <= 28 and cycle % 2:
+                        order.append("validation_timeout")
+                        raise TelegramOperationTimeoutError
+                    return await super().validate_account()
+
+                async def open(self) -> None:
+                    if 1 <= cycle <= 28 and not cycle % 2:
+                        order.append("open_connection_error")
+                        raise TelegramTransientError(cause=ConnectionError())
+                    await super().open()
+
+                async def iter_history_pages(
+                    self, query: TelegramHistoryQuery
+                ) -> AsyncIterator[TelegramHistoryPage]:
+                    del query
+                    messages: tuple[TelegramTextMessage, ...] = (source_message(1),)
+                    if cycle >= 29:
+                        messages += (source_message(2),)
+                    yield TelegramHistoryPage(messages)
+
+                async def wait_disconnected(self) -> None:
+                    await super().wait_disconnected()
+                    if cycle == 0:
+                        raise ConnectionError("private session path and phone")
+
+            class ObservableWorker(CriticalRuntimeWorker):
+                def mark_operational(self) -> None:
+                    super().mark_operational()
+                    readiness.put_nowait(cycle)
+
+            gateway = OutageGateway(
+                (),
+                [],
+                order,
+                live_entered=asyncio.Event(),
+                history_entered=asyncio.Event(),
+                history_release=asyncio.Event(),
+                disconnected=asyncio.Event(),
+            )
+            worker = ObservableWorker(order)
+            resources = replace(foundation, shutdown_reasons=[])
+            app = runtime_application(gateway, resources, worker)
+            lifecycles.append((gateway, resources, worker, app))
+            return app
+
+        task = asyncio.create_task(
+            run_operational_runtime(
+                create,
+                Path("example.json"),
+                environ={},
+                logger=foundation.logger,
+                sleeper=sleep,
+                jitter_source=lambda: jitter,
+                monotonic_clock=lambda: now,
+            )
+        )
+        assert await readiness.get() == 0
+        # An SDK-level reconnect does not complete the disconnected future.
+        await lifecycles[0][2].second_heartbeat.wait()
+        assert len(lifecycles) == 1
+        assert order.count("subscribe") == 1
+        disconnect = lifecycles[0][0].disconnected
+        assert disconnect is not None
+        disconnect.set()
+        assert await readiness.get() == 29
+        multiplier = 0.8 + 0.4 * jitter
+        assert delays[:7] == pytest.approx(
+            [min(step * multiplier, 300) for step in [15, 30, 60, 120, 240, 300, 300]]
+        )
+        assert all(0 < delay <= 300 for delay in delays)
+        assert len(delays) == 29
+        assert now > 3600
+        attempts = (
+            foundation.configuration.settings.telegram.ingestion.max_reconnect_attempts
+        )
+        assert order.count("validation_timeout") == 14 * attempts
+        assert order.count("open_connection_error") == 14 * attempts
+        worker = lifecycles[-1][2]
+        worker.immediate_job.set()
+        await worker.immediate_published.wait()
+        assert worker.publication_count == 1
+        assert {item.source_message_id for item in foundation.repository.posts} == {
+            1,
+            2,
+        }
+        # An early flap keeps the capped step. Sustained readiness resets it.
+        now += 10
+        disconnect = lifecycles[-1][0].disconnected
+        assert disconnect is not None
+        disconnect.set()
+        assert await readiness.get() == 30
+        assert delays[-1] == pytest.approx(min(300 * multiplier, 300))
+        now += 300
+        disconnect = lifecycles[-1][0].disconnected
+        assert disconnect is not None
+        disconnect.set()
+        assert await readiness.get() == 31
+        assert delays[-1] == pytest.approx(15 * multiplier)
+        lifecycles[-1][3].request_stop()
+        assert await task is FoundationExitCode.SUCCESS
+        assert all(
+            gateway.close_calls == resources.shutdown_calls == 1
+            for gateway, resources, _, _ in lifecycles
+        )
+        names = [event["event_name"] for event in sink.events]
+        assert names.count("runtime_recovery_prolonged") == 1
+        assert names.count("runtime_recovered") == 3
+        assert "private session path and phone" not in str(sink.events)
+
+    run(asyncio.wait_for(scenario(), timeout=5))

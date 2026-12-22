@@ -87,8 +87,13 @@ async def execute_with_retry[T](
     logger: RetryEventLogger,
     sleeper: AsyncSleeper,
     jitter_source: JitterSource,
+    retry_delay_floor: Callable[[Exception], float | None] | None = None,
 ) -> T:
-    """Run an async operation with bounded, classified, observable retries."""
+    """Retry safely with an optional caller-specific eligibility and delay floor.
+
+    A supplied selector returns None to stop or the minimum delay for the error.
+    The policy still bounds the number of attempts and its own backoff.
+    """
     from telegram_assist_bot.shared.config import LogLevel
 
     if operation_is_safe_to_retry is not True:
@@ -110,13 +115,16 @@ async def execute_with_retry[T](
             cancellation = _find_cancellation(error)
             if cancellation is not None:
                 raise cancellation from None
-            classification = classify_error(error)
+            if retry_delay_floor is None:
+                minimum_delay = 0.0 if classify_error(error).retryable else None
+            else:
+                minimum_delay = retry_delay_floor(error)
             common_fields: dict[str, object] = {
                 "operation_name": operation_name,
                 "attempt": attempt,
                 "max_attempts": policy.max_attempts,
             }
-            if not classification.retryable or attempt >= policy.max_attempts:
+            if minimum_delay is None or attempt >= policy.max_attempts:
                 emitted = _emit_retry_event(
                     logger,
                     level=LogLevel.ERROR,
@@ -125,7 +133,7 @@ async def execute_with_retry[T](
                         **common_fields,
                         "reason": (
                             "max_attempts_exhausted"
-                            if classification.retryable
+                            if minimum_delay is not None
                             else "non_retryable"
                         ),
                     },
@@ -135,7 +143,10 @@ async def execute_with_retry[T](
                     error.add_note("Structured retry event emission failed.")
                 raise
 
-            delay = policy.delay_for_retry(attempt, random_value=jitter_source())
+            delay = max(
+                policy.delay_for_retry(attempt, random_value=jitter_source()),
+                minimum_delay,
+            )
             emitted = _emit_retry_event(
                 logger,
                 level=LogLevel.WARNING,

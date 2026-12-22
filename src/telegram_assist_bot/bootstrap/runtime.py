@@ -105,6 +105,7 @@ def emit_startup_failure(
     *,
     failure_class: StartupFailureClass,
     error: BaseException,
+    include_error_message: bool = True,
 ) -> None:
     """Emit exactly one classified startup event without sensitive details."""
     exit_code = startup_exit_code(failure_class)
@@ -121,7 +122,7 @@ def emit_startup_failure(
             "failure_class": failure_class.value,
             "failure_type": type(error).__name__,
         },
-        error=error,
+        error=error if include_error_message else None,
     )
 
 
@@ -501,7 +502,7 @@ class FoundationApplication:
             if self._state is _LifecycleState.NEW:
                 self._state = _LifecycleState.STOPPED
             return
-        await _wait_for_task_completion(task)
+        await wait_for_shutdown(task)
 
     async def _start_mongodb(self, loaded: LoadedConfiguration) -> None:
         config = loaded.settings.mongodb
@@ -686,7 +687,7 @@ class FoundationApplication:
         if task is None:
             return
         try:
-            await _wait_for_task_completion(task)
+            await wait_for_shutdown(task)
         except asyncio.CancelledError:
             if isinstance(original_error, asyncio.CancelledError):
                 original_error.add_note(
@@ -698,7 +699,8 @@ class FoundationApplication:
             original_error.add_note("Foundation startup cleanup failed safely.")
 
 
-async def _wait_for_task_completion(task: asyncio.Task[None]) -> None:
+async def wait_for_shutdown(task: asyncio.Task[None]) -> None:
+    """Finish owned shutdown before propagating deferred cancellation."""
     cancellation: asyncio.CancelledError | None = None
     while not task.done():
         try:
@@ -818,4 +820,5 @@ __all__ = (
     "create_foundation_application",
     "emit_startup_failure",
     "startup_exit_code",
+    "wait_for_shutdown",
 )

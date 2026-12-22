@@ -411,6 +411,36 @@ restores only the existing identity-checked runtime after host/Docker starts;
 it does not add an unbounded process restart loop. The marker makes legacy boot
 recovery start only the other services, never this runtime.
 
+Indefinite runtime recovery applies only to positively identified transient
+Telegram failures. The process releases its tasks, session and MongoDB client
+before each replacement. Recovery uses jittered delays starting at 15 seconds
+and capped at five minutes. The runtime honors Telegram FloodWait as a minimum
+on both bounded startup retries and lifecycle retries. Five minutes of
+operational readiness reset backoff. A short disconnect repaired by Telethon
+keeps the current runtime lifecycle.
+
+An ambiguous `AuthKeyNotFound` or other unknown failure takes the bounded
+infrastructure exit, preserving the session file and relying on Docker's
+`on-failure:20` policy. If that budget is exhausted, the runtime can remain
+stopped until an operator or a configured host recovery event starts it.
+Confirmed authorization failures retain the terminal exit.
+
+Compare `docker compose ps --all runtime`, runtime logs and heartbeat freshness
+when diagnosing an outage. A running container can be waiting to reconnect.
+A fresh `running` heartbeat follows `operational_runtime_ready`. A missing,
+stale, `starting` or `stopped` heartbeat is offline in the approval panel.
+`runtime_recovery_scheduled` reports the stage, attempt and delay.
+`runtime_recovery_prolonged` reports an extended outage once per failure streak.
+`runtime_recovered` records a return to readiness, and `runtime_terminal_stop`
+records a deliberate terminal exit. The oneshot unit's `active (exited)` status
+only describes its Compose invocation. Check the actual installed unit before
+changing ownership, since an instance can still use a legacy whole-stack unit.
+
+Recovery uses the existing, unchanged history window, checkpoints and durable
+jobs. An outage longer than the window can leave older source posts outside
+automatic collection. Existing uncertain publication outcomes retain their
+reconciliation and operator-review rules.
+
 Persistent intentional administrative shutdown:
 
 ```sh

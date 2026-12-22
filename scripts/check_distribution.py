@@ -109,6 +109,7 @@ def validate_wheel(wheel_path: Path) -> None:
                 f"{EXPECTED_IMPORT_PACKAGE}/bootstrap/__init__.py",
                 f"{EXPECTED_IMPORT_PACKAGE}/bootstrap/cli.py",
                 f"{EXPECTED_IMPORT_PACKAGE}/bootstrap/runtime.py",
+                f"{EXPECTED_IMPORT_PACKAGE}/bootstrap/runtime_recovery.py",
                 f"{EXPECTED_IMPORT_PACKAGE}/bootstrap/telegram_login.py",
                 f"{EXPECTED_IMPORT_PACKAGE}/bootstrap/telegram_validation.py",
                 f"{EXPECTED_IMPORT_PACKAGE}/bootstrap/text_ingestion.py",
